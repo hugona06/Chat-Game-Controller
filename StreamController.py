@@ -1,6 +1,25 @@
+"""Controlador de juegos mediante chat en directo para Twitch y TikTok.
+
+Este módulo conecta los chats en tiempo real de Twitch (vía WebSocket IRC) y
+TikTok Live con la ventana de un juego o aplicación en Windows, traduciendo los
+mensajes de los espectadores en pulsaciones de teclado, clics de ratón y
+movimientos suaves de cámara.
+
+Arquitectura principal:
+    - Hilo de interfaz gráfica (CustomTkinter): gestiona la configuración en
+      caliente, la captura de teclas/botones y la consola de eventos.
+    - Hilo de motor asíncrono (asyncio): ejecuta en paralelo los clientes de
+      chat, el monitor de actividad física del streamer y los canales de
+      ejecución independientes por comando.
+    - Capa nativa Win32 (ctypes + pydirectinput): protege el foco de la propia
+      aplicación, distingue entre entradas humanas y sintéticas y envía eventos
+      de bajo nivel incluso para botones laterales del ratón (X1/X2).
+"""
+
 import asyncio
 from collections import deque
 import ctypes
+from dataclasses import asdict, dataclass, field
 import json
 import os
 import queue
@@ -8,10 +27,10 @@ import re
 import sys
 import threading
 import time
+from typing import Callable
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
-from typing import Callable
+
 import customtkinter as ctk
 import pydirectinput
 from TikTokLive import TikTokLiveClient
@@ -23,6 +42,10 @@ try:
 except ImportError:
     FollowEvent = None
 
+# ---------------------------------------------------------------------------
+# Constantes de temporización, límites y comportamiento
+# ---------------------------------------------------------------------------
+
 OWN_PID = os.getpid()
 USER_COOLDOWN_SECONDS = 1.5
 MAX_CHANNEL_SECONDS = 4.0
@@ -30,13 +53,20 @@ CHANNEL_SATURATION_COOLDOWN = 1.0
 TEST_DELAY_SECONDS = 2.0
 MAX_LOG_LINES = 300
 STREAMER_MAX_REPEATS = 50
+
 DEFAULT_KEY_HOLD_DURATION = 0.35
 DEFAULT_CLICK_HOLD_DURATION = 0.06
 DEFAULT_CLICK_GAP_DURATION = 0.06
 DEFAULT_MOVE_BASE_DURATION = 0.15
 NO_WINDOW_LABEL = "Selecciona una ventana..."
 
+# Teclas de desplazamiento que se mantienen pulsadas de forma continua cuando
+# llegan varias repeticiones seguidas (ej. "w3") en lugar de soltar y pulsar.
 CONTINUOUS_HOLD_KEYS = {"w", "a", "s", "d", "up", "down", "left", "right"}
+
+# ---------------------------------------------------------------------------
+# Paleta de colores de la interfaz (tema oscuro)
+# ---------------------------------------------------------------------------
 
 BG_ROOT = "#0F1117"
 BG_SURFACE = "#161B22"
@@ -83,6 +113,8 @@ DANGER_PILL_FG = "#FCA5A5"
 NEUTRAL_PILL_BG = "#1E2430"
 NEUTRAL_PILL_FG = "#94A3B8"
 
+# Si se ejecuta empaquetado con PyInstaller (sys.frozen), guarda la config
+# junto al ejecutable
 APP_DIR = os.path.dirname(
     os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)
 )
@@ -125,6 +157,8 @@ MOUSE_BUTTON_LABELS: dict[str, str] = {
     "x2": "X2 (LATERAL 2)",
 }
 
+# Equivalencias entre los nombres de tecla de Tkinter (keysym) y los códigos
+# que espera pydirectinput para enviar pulsaciones DirectInput.
 TK_KEYSYM_TO_PYDIRECTINPUT: dict[str, str] = {
     "return": "enter",
     "kp_enter": "enter",
@@ -164,6 +198,8 @@ TK_KEYSYM_TO_PYDIRECTINPUT: dict[str, str] = {
     "grave": "`",
 }
 
+# Eliminamos el retardo artificial interno de pydirectinput para controlar
+# nosotros los tiempos con precisión asíncrona.
 pydirectinput.PAUSE = 0
 
 _kernel32 = ctypes.windll.kernel32
@@ -171,7 +207,14 @@ _kernel32.GetTickCount.restype = ctypes.c_uint
 _last_synthetic_tick: int = 0
 
 
+# ---------------------------------------------------------------------------
+# Estructuras nativas Win32 (ctypes)
+# ---------------------------------------------------------------------------
+
+
 class LASTINPUTINFO(ctypes.Structure):
+    """Estructura Win32 para consultar la marca de tiempo del último evento."""
+
     _fields_ = [
         ("cbSize", ctypes.c_uint),
         ("dwTime", ctypes.c_uint),
@@ -179,6 +222,8 @@ class LASTINPUTINFO(ctypes.Structure):
 
 
 class MOUSEINPUT(ctypes.Structure):
+    """Representa un evento de ratón para la API SendInput de Windows."""
+
     _fields_ = [
         ("dx", ctypes.c_long),
         ("dy", ctypes.c_long),
@@ -190,6 +235,8 @@ class MOUSEINPUT(ctypes.Structure):
 
 
 class KEYBDINPUT(ctypes.Structure):
+    """Representa un evento de teclado para la API SendInput de Windows."""
+
     _fields_ = [
         ("wVk", ctypes.c_ushort),
         ("wScan", ctypes.c_ushort),
@@ -200,6 +247,8 @@ class KEYBDINPUT(ctypes.Structure):
 
 
 class HARDWAREINPUT(ctypes.Structure):
+    """Representa un evento de hardware genérico en la unión INPUT de Win32."""
+
     _fields_ = [
         ("uMsg", ctypes.c_ulong),
         ("wParamL", ctypes.c_ushort),
@@ -208,6 +257,8 @@ class HARDWAREINPUT(ctypes.Structure):
 
 
 class _INPUT_UNION(ctypes.Union):
+    """Unión interna requerida por la estructura INPUT de user32.SendInput."""
+
     _fields_ = [
         ("mi", MOUSEINPUT),
         ("ki", KEYBDINPUT),
@@ -216,17 +267,34 @@ class _INPUT_UNION(ctypes.Union):
 
 
 class INPUT(ctypes.Structure):
+    """Estructura raíz consumida por user32.SendInput."""
+
     _fields_ = [
         ("type", ctypes.c_ulong),
         ("union", _INPUT_UNION),
     ]
 
 
+# ---------------------------------------------------------------------------
+# Utilidades de entrada física, ratón y detección de actividad humana
+# ---------------------------------------------------------------------------
+
+
 def format_mouse_button_label(button: str) -> str:
+    """Devuelve una etiqueta legible para un identificador de botón de ratón."""
     return MOUSE_BUTTON_LABELS.get(button, button.upper())
 
 
 def send_mouse_xbutton(button: str, is_down: bool) -> None:
+    """Envía pulsación o liberación de botones laterales del ratón (X1/X2).
+
+    pydirectinput solo soporta left/middle/right de forma nativa, por lo que
+    usamos user32.SendInput directamente con MOUSEEVENTF_XDOWN / XUP.
+
+    Args:
+        button: Identificador del botón lateral ("x1" o "x2").
+        is_down: True para presionar el botón, False para soltarlo.
+    """
     x_data = 0x0001 if button == "x1" else 0x0002
     flags = 0x0080 if is_down else 0x0100
     mi = MOUSEINPUT(dx=0, dy=0, mouseData=x_data, dwFlags=flags, time=0, dwExtraInfo=0)
@@ -235,11 +303,13 @@ def send_mouse_xbutton(button: str, is_down: bool) -> None:
 
 
 def mark_synthetic_input() -> None:
+    """Registra el tick actual de Windows tras inyectar una entrada del chat."""
     global _last_synthetic_tick
     _last_synthetic_tick = int(_kernel32.GetTickCount())
 
 
 def get_last_input_tick() -> int:
+    """Obtiene el tick (ms) del último evento de teclado/ratón en el sistema."""
     lii = LASTINPUTINFO()
     lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
     if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
@@ -248,10 +318,20 @@ def get_last_input_tick() -> int:
 
 
 def tick_diff_ms(newer_tick: int, older_tick: int) -> int:
+    """Calcula la diferencia en milisegundos manejando el desbordamiento de 32 bits."""
     return (newer_tick - older_tick) & 0xFFFFFFFF
 
 
 def translate_tk_key_event(event) -> str | None:
+    """Convierte un evento KeyPress de Tkinter al nombre de tecla de pydirectinput.
+
+    Args:
+        event: Evento recibido por el binding ``<KeyPress>`` de Tkinter.
+
+    Returns:
+        Nombre normalizado compatible con pydirectinput, o None si la tecla no
+        está soportada.
+    """
     keysym = str(getattr(event, "keysym", "") or "").strip()
     if not keysym:
         return None
@@ -269,11 +349,19 @@ def translate_tk_key_event(event) -> str | None:
 
 
 class PhysicalInputArbiter:
+    """Árbitro con conteo de referencias para teclas y botones pulsados.
+
+    Evita conflictos si dos comandos distintos apuntan a la misma tecla física y
+    garantiza que ninguna tecla quede "pegada" al pausar, perder el foco o
+    detener el motor.
+    """
+
     def __init__(self) -> None:
         self._key_refs: dict[str, int] = {}
         self._mouse_refs: dict[str, int] = {}
 
     def key_down(self, key: str) -> None:
+        """Presiona una tecla física solo si no estaba ya mantenida."""
         count = self._key_refs.get(key, 0) + 1
         self._key_refs[key] = count
         if count == 1:
@@ -282,6 +370,7 @@ class PhysicalInputArbiter:
             mark_synthetic_input()
 
     def key_up(self, key: str) -> None:
+        """Libera una tecla física cuando su contador de referencias llega a cero."""
         count = self._key_refs.get(key, 0)
         if count <= 1:
             self._key_refs.pop(key, None)
@@ -293,6 +382,7 @@ class PhysicalInputArbiter:
             self._key_refs[key] = count - 1
 
     def mouse_down(self, button: str) -> None:
+        """Presiona un botón del ratón solo si no estaba ya mantenido."""
         count = self._mouse_refs.get(button, 0) + 1
         self._mouse_refs[button] = count
         if count == 1:
@@ -304,6 +394,7 @@ class PhysicalInputArbiter:
             mark_synthetic_input()
 
     def mouse_up(self, button: str) -> None:
+        """Libera un botón del ratón cuando su contador de referencias llega a cero."""
         count = self._mouse_refs.get(button, 0)
         if count <= 1:
             self._mouse_refs.pop(button, None)
@@ -318,6 +409,7 @@ class PhysicalInputArbiter:
             self._mouse_refs[button] = count - 1
 
     def release_all(self) -> None:
+        """Suelta de emergencia todas las teclas y botones activos."""
         for key in list(self._key_refs.keys()):
             try:
                 mark_synthetic_input()
@@ -340,8 +432,15 @@ class PhysicalInputArbiter:
         self._mouse_refs.clear()
 
 
+# ---------------------------------------------------------------------------
+# Modelos de datos y colas de ejecución por canal
+# ---------------------------------------------------------------------------
+
+
 @dataclass
 class CommandMapping:
+    """Define la relación entre un comando del chat y su acción física."""
+
     name: str
     action_type: str
     target: str
@@ -351,6 +450,7 @@ class CommandMapping:
 
 
 def get_default_mappings() -> list[CommandMapping]:
+    """Devuelve la configuración inicial de controles estándar (WASD, cámara y clics)."""
     return [
         CommandMapping("w", ACTION_TYPE_KEY, "w", DEFAULT_KEY_HOLD_DURATION, LIMIT_MODE_RANK, 3),
         CommandMapping("a", ACTION_TYPE_KEY, "a", DEFAULT_KEY_HOLD_DURATION, LIMIT_MODE_RANK, 3),
@@ -370,12 +470,22 @@ def get_default_mappings() -> list[CommandMapping]:
 
 @dataclass
 class CommandBatch:
+    """Lote de repeticiones pendientes enviado por un usuario en una plataforma."""
+
     platform: str
     user: str
     remaining_units: int
 
 
 class CommandChannel:
+    """Cola asíncrona independiente para un comando concreto.
+
+    Aísla cada acción para que el spam en una tecla (por ejemplo, muchos ``w``)
+    no bloquee otras acciones simultáneas como saltar o disparar, aplicando un
+    tope de tiempo acumulado (``MAX_CHANNEL_SECONDS``) y una pausa de enfriamiento
+    si el canal se satura.
+    """
+
     def __init__(self, name: str) -> None:
         self.name = name
         self.items: deque[CommandBatch] = deque()
@@ -385,12 +495,14 @@ class CommandChannel:
         self.task: asyncio.Task | None = None
 
     def clear(self) -> None:
+        """Vacía las acciones pendientes y restablece el estado del canal."""
         self.items.clear()
         self.active_remaining_seconds = 0.0
         self.locked_until = 0.0
         self.event.clear()
 
     def buffered_seconds(self, unit_duration: float) -> float:
+        """Calcula los segundos totales de ejecución actualmente en cola."""
         queued_units = sum(item.remaining_units for item in self.items)
         return self.active_remaining_seconds + (queued_units * unit_duration)
 
@@ -401,6 +513,17 @@ class CommandChannel:
         requested_count: int,
         unit_duration: float,
     ) -> tuple[int, bool, float]:
+        """Intenta encolar repeticiones respetando el límite de tiempo del canal.
+
+        Args:
+            platform: Plataforma de origen ("twitch", "tiktok" o "prueba").
+            user: Nombre del usuario que envió el comando.
+            requested_count: Número de repeticiones solicitadas.
+            unit_duration: Duración en segundos de una sola repetición.
+
+        Returns:
+            Tupla ``(aceptadas, canal_saturado, segundos_bloqueo)``.
+        """
         now = time.monotonic()
         if now < self.locked_until:
             return 0, True, max(0.0, self.locked_until - now)
@@ -432,6 +555,8 @@ class CommandChannel:
 
 @dataclass
 class RuntimeSettings:
+    """Estado de configuración compartida entre la interfaz y el motor."""
+
     twitch_channel: str = ""
     twitch_enabled: bool = True
     tiktok_user: str = ""
@@ -466,6 +591,7 @@ class RuntimeSettings:
 
 
 def load_saved_settings() -> RuntimeSettings:
+    """Carga la configuración desde disco o devuelve los valores por defecto."""
     settings = RuntimeSettings()
     if not os.path.exists(CONFIG_FILE_PATH):
         return settings
@@ -571,6 +697,7 @@ def load_saved_settings() -> RuntimeSettings:
 
 
 def save_settings_to_disk(settings: RuntimeSettings) -> tuple[bool, str]:
+    """Serializa la configuración actual en ``stream_controller_config.json``."""
     payload = {
         "twitch_channel": settings.twitch_channel,
         "twitch_enabled": settings.twitch_enabled,
@@ -608,7 +735,13 @@ def save_settings_to_disk(settings: RuntimeSettings) -> tuple[bool, str]:
         return False, str(exc)
 
 
+# ---------------------------------------------------------------------------
+# Gestión y protección de ventanas en Windows (Win32 API)
+# ---------------------------------------------------------------------------
+
+
 def is_own_process_window(hwnd: int) -> bool:
+    """Comprueba si un handle de ventana pertenece a este mismo proceso."""
     if not hwnd:
         return False
     pid = ctypes.c_ulong(0)
@@ -617,6 +750,7 @@ def is_own_process_window(hwnd: int) -> bool:
 
 
 def get_open_windows(exclude_hwnds: set[int] | None = None) -> dict[str, int]:
+    """Enumera las ventanas visibles del escritorio excluyendo las de esta app."""
     user32 = ctypes.windll.user32
     excluded = exclude_hwnds or set()
     windows: dict[str, int] = {}
@@ -651,6 +785,7 @@ def get_open_windows(exclude_hwnds: set[int] | None = None) -> dict[str, int]:
 
 
 def find_hwnd_by_title(title: str, exclude_hwnds: set[int] | None = None) -> int:
+    """Busca el HWND actual de una ventana a partir de su título guardado."""
     clean_target = re.sub(r"\s+\(\d+\)$", "", title).strip().lower()
     if not clean_target:
         return 0
@@ -666,6 +801,7 @@ def find_hwnd_by_title(title: str, exclude_hwnds: set[int] | None = None) -> int
 
 
 def get_foreground_root_hwnd() -> int:
+    """Devuelve el HWND raíz (GA_ROOT = 2) de la ventana actualmente activa."""
     user32 = ctypes.windll.user32
     fg_hwnd = user32.GetForegroundWindow()
     if not fg_hwnd:
@@ -674,6 +810,7 @@ def get_foreground_root_hwnd() -> int:
 
 
 def is_hwnd_focused(target_hwnd: int) -> bool:
+    """Verifica si la ventana objetivo (o una hija suya) tiene el foco activo."""
     if not target_hwnd or is_own_process_window(target_hwnd):
         return False
     user32 = ctypes.windll.user32
@@ -689,6 +826,11 @@ def is_hwnd_focused(target_hwnd: int) -> bool:
 
 
 def is_target_uipi_blocked(target_hwnd: int) -> bool:
+    """Detecta si el proceso objetivo corre elevado (Administrador) frente a esta app.
+
+    Windows bloquea mediante UIPI el envío de teclas desde procesos estándar
+    hacia ventanas con privilegios de Administrador (error 5: Access Denied).
+    """
     user32 = ctypes.windll.user32
     pid = ctypes.c_ulong(0)
     user32.GetWindowThreadProcessId(target_hwnd, ctypes.byref(pid))
@@ -702,11 +844,12 @@ def is_target_uipi_blocked(target_hwnd: int) -> bool:
 
 
 def bring_hwnd_to_foreground(target_hwnd: int) -> bool:
+    """Trae una ventana externa al frente adjuntando temporalmente los hilos de entrada."""
     user32 = ctypes.windll.user32
     if not user32.IsWindow(target_hwnd) or is_own_process_window(target_hwnd):
         return False
     if user32.IsIconic(target_hwnd):
-        user32.ShowWindow(target_hwnd, 9)
+        user32.ShowWindow(target_hwnd, 9)  # SW_RESTORE
     if is_hwnd_focused(target_hwnd):
         return True
 
@@ -738,11 +881,17 @@ def bring_hwnd_to_foreground(target_hwnd: int) -> bool:
     return is_hwnd_focused(target_hwnd)
 
 
+# ---------------------------------------------------------------------------
+# Ejecución asíncrona de acciones y parser de comandos
+# ---------------------------------------------------------------------------
+
+
 async def sleep_interruptible(
     total_duration: float,
     should_abort: Callable[[], bool],
     on_tick: Callable[[float], None] | None = None,
 ) -> bool:
+    """Espera ``total_duration`` segundos comprobando cada 20 ms si debe abortarse."""
     end_time = time.monotonic() + total_duration
     while True:
         remaining = end_time - time.monotonic()
@@ -764,6 +913,11 @@ async def move_mouse_smooth(
     should_abort: Callable[[], bool] | None = None,
     on_tick: Callable[[float], None] | None = None,
 ) -> bool:
+    """Desplaza el ratón de forma relativa interpolando en varios pasos suaves.
+
+    Esto evita giros bruscos de cámara en juegos 3D en primera/tercera persona
+    donde los motores ignoran saltos instantáneos demasiado grandes.
+    """
     safe_speed = max(0.1, min(5.0, speed))
     duration = DEFAULT_MOVE_BASE_DURATION / safe_speed
     steps = max(4, min(20, int(duration / 0.012)))
@@ -792,6 +946,12 @@ async def move_mouse_smooth(
 
 
 def parse_command(raw_text: str, mappings: dict[str, CommandMapping]) -> tuple[str, int] | None:
+    """Interpreta un mensaje de chat buscando un comando mapeado y un multiplicador opcional.
+
+    Ejemplos válidos: ``"w"`` -> ``("w", 1)``, ``"salto 3"`` o ``"w5"`` -> ``("w", 5)``.
+    Se ordenan las claves de mayor a menor longitud para evitar colisiones entre
+    prefijos (por ejemplo, distinguir ``"up"`` de ``"u"``).
+    """
     clean = raw_text.strip().lower()
     if not clean:
         return None
@@ -807,7 +967,18 @@ def parse_command(raw_text: str, mappings: dict[str, CommandMapping]) -> tuple[s
     return None
 
 
+# ---------------------------------------------------------------------------
+# Clientes y evaluación de permisos: Twitch y TikTok Live
+# ---------------------------------------------------------------------------
+
+
 class TwitchFollowerResolver:
+    """Consulta y cachea el estado y antigüedad de seguimiento en Twitch.
+
+    Utiliza la API oficial Helix cuando el streamer proporciona un token OAuth
+    y recurre automáticamente al endpoint público de DecAPI como respaldo.
+    """
+
     def __init__(self, channel: str):
         self.channel = channel.strip().lower().lstrip("#")
         self.cache: dict[str, tuple[bool, float, float]] = {}
@@ -816,6 +987,7 @@ class TwitchFollowerResolver:
         self._last_token: str = ""
 
     def _parse_decapi_minutes(self, text: str) -> tuple[bool, float]:
+        """Convierte la respuesta textual de DecAPI en minutos totales siguiendo."""
         lower = text.lower().strip()
         if not lower or "not following" in lower or "error" in lower or "no user" in lower:
             return False, 0.0
@@ -836,6 +1008,7 @@ class TwitchFollowerResolver:
         return True, total_minutes
 
     def _query_sync(self, username: str, user_id: str, oauth_token: str) -> tuple[bool, float]:
+        """Realiza la petición HTTP síncrona (ejecutada en hilo secundario)."""
         clean_token = oauth_token.strip().removeprefix("oauth:").removeprefix("Bearer ")
         if clean_token and user_id:
             try:
@@ -908,6 +1081,7 @@ class TwitchFollowerResolver:
             return False, 0.0
 
     async def get_follow_status(self, username: str, user_id: str, oauth_token: str) -> tuple[bool, float]:
+        """Devuelve ``(es_seguidor, minutos_siguiendo)`` usando caché de 5 minutos."""
         key = user_id or username.lower()
         now = time.monotonic()
         cached = self.cache.get(key)
@@ -920,6 +1094,8 @@ class TwitchFollowerResolver:
 
 
 class InputController:
+    """Núcleo de control que valida ventanas, cede turnos al streamer y ejecuta colas."""
+
     def __init__(
         self,
         target_hwnd: int,
@@ -953,6 +1129,7 @@ class InputController:
         self.settings = settings
 
     def set_target_window(self, hwnd: int, title: str) -> None:
+        """Actualiza el handle y título de la ventana objetivo."""
         if is_own_process_window(hwnd):
             self.target_hwnd = 0
             return
@@ -962,13 +1139,16 @@ class InputController:
         self._focus_cache_mono = 0.0
 
     def log(self, message: str) -> None:
+        """Envía una línea de registro hacia la cola segura de la interfaz."""
         self.ui_queue.put(("log", message))
 
     def notify_status(self) -> None:
+        """Notifica a la interfaz gráfica el estado actual (ACTIVO / PAUSADO)."""
         status = "PAUSADO" if self.paused else "ACTIVO"
         self.ui_queue.put(("status", status))
 
     def get_unit_duration(self, mapping: CommandMapping) -> float:
+        """Calcula el tiempo base que consume una unidad de ejecución del comando."""
         if mapping.action_type == ACTION_TYPE_KEY:
             return DEFAULT_KEY_HOLD_DURATION
         if mapping.action_type == ACTION_TYPE_CLICK:
@@ -977,6 +1157,7 @@ class InputController:
         return DEFAULT_MOVE_BASE_DURATION / safe_speed
 
     def sync_channels(self) -> None:
+        """Crea o elimina trabajadores de canal según los comandos mapeados activos."""
         active_names = set(self.settings.mappings.keys())
         for removed_name in list(self.channels.keys()):
             if removed_name not in active_names:
@@ -994,6 +1175,7 @@ class InputController:
                 ch.task = asyncio.create_task(self._channel_worker(ch))
 
     async def shutdown_channels(self) -> None:
+        """Cancela todos los canales activos y libera cualquier tecla retenida."""
         tasks = []
         for ch in self.channels.values():
             ch.clear()
@@ -1006,9 +1188,12 @@ class InputController:
         self.input_arbiter.release_all()
 
     def _poll_physical_human_input(self) -> None:
+        """Detecta movimiento físico del streamer diferenciándolo de entradas del chat."""
         current_tick = get_last_input_tick()
         if current_tick != self._last_observed_input_tick:
             self._last_observed_input_tick = current_tick
+            # Si pasaron más de 150 ms desde nuestra última inyección sintética,
+            # el evento proviene del teclado/ratón físico del usuario.
             if tick_diff_ms(current_tick, _last_synthetic_tick) > 150:
                 now = time.monotonic()
                 self._last_human_input_mono = now
@@ -1023,6 +1208,7 @@ class InputController:
             self.log("[TURNO] Control devuelto al chat.")
 
     def _resolve_valid_hwnd(self) -> int:
+        """Valida el HWND actual o intenta recuperarlo por título si el juego reinició."""
         user32 = ctypes.windll.user32
         if self.target_hwnd and not is_own_process_window(self.target_hwnd) and user32.IsWindow(self.target_hwnd):
             return self.target_hwnd
@@ -1034,6 +1220,7 @@ class InputController:
         return 0
 
     def _is_app_focused(self) -> bool:
+        """Indica si alguna ventana de esta propia aplicación tiene el foco."""
         fg_hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
         if not fg_hwnd:
             return False
@@ -1043,6 +1230,7 @@ class InputController:
         return fg_root in self.protected_hwnds or is_own_process_window(fg_root)
 
     def _is_target_ready_fast(self, hwnd: int) -> bool:
+        """Comprobación rápida de foco con micro-caché de 10 ms para los bucles."""
         now = time.monotonic()
         if hwnd == self._focus_cache_hwnd and (now - self._focus_cache_mono) < 0.01:
             return self._focus_cache_ok
@@ -1053,6 +1241,7 @@ class InputController:
         return ok
 
     def _should_abort_execution(self, hwnd: int) -> bool:
+        """Evalúa si una acción en curso debe cortarse inmediatamente."""
         if self.paused:
             return True
         self._poll_physical_human_input()
@@ -1061,6 +1250,7 @@ class InputController:
         return not self._is_target_ready_fast(hwnd)
 
     def _log_wait_throttled(self, reason: str) -> None:
+        """Evita inundar la consola cuando múltiples canales esperan por el mismo motivo."""
         now = time.monotonic()
         if reason != self._last_wait_reason or (now - self._last_wait_log_mono) >= 1.5:
             self._last_wait_reason = reason
@@ -1068,6 +1258,7 @@ class InputController:
             self.log(f"  -> En espera: {reason}")
 
     async def prepare_target_window(self) -> tuple[bool, str, int]:
+        """Asegura que la ventana objetivo es válida y está lista para recibir input."""
         async with self._focus_lock:
             self._poll_physical_human_input()
             now = time.monotonic()
@@ -1081,7 +1272,10 @@ class InputController:
 
             if is_target_uipi_blocked(hwnd) and not self._warned_uipi:
                 self._warned_uipi = True
-                self.log("[AVISO] La ventana objetivo corre como Administrador. Abre esta app como Administrador o Windows bloqueará las teclas.")
+                self.log(
+                    "[AVISO] La ventana objetivo corre como Administrador. "
+                    "Abre esta app como Administrador o Windows bloqueará las teclas."
+                )
 
             if self._is_app_focused():
                 return False, "Protegido: la aplicación tiene el foco activo", 0
@@ -1113,6 +1307,7 @@ class InputController:
             return False, "Windows impidió enfocar la ventana seleccionada", 0
 
     async def _channel_worker(self, channel: CommandChannel) -> None:
+        """Corrutina consumidora dedicada a ejecutar las acciones de un canal."""
         try:
             while True:
                 await channel.event.wait()
@@ -1237,6 +1432,7 @@ class InputController:
             pass
 
     def toggle_pause(self) -> None:
+        """Alterna la pausa global del sistema y limpia todas las colas al pausar."""
         self.paused = not self.paused
         if self.paused:
             self.drain_queue()
@@ -1254,6 +1450,7 @@ class InputController:
         allowed: bool = True,
         deny_reason: str = "",
     ) -> None:
+        """Filtra por cooldown/permisos y encola un mensaje recibido del chat."""
         if platform == "twitch" and not self.settings.twitch_enabled:
             return
         if platform == "tiktok" and not self.settings.tiktok_enabled:
@@ -1316,15 +1513,17 @@ class InputController:
         self.log(f"[{platform.upper()}] {user}: {clean_text}{tag}")
 
     def drain_queue(self) -> None:
+        """Vacía todos los canales y suelta cualquier entrada física activa."""
         for channel in self.channels.values():
             channel.clear()
         self.input_arbiter.release_all()
 
     async def monitor_system(self) -> None:
+        """Vigila en segundo plano la actividad del streamer y la tecla global F12."""
         try:
             while True:
                 self._poll_physical_human_input()
-                state = ctypes.windll.user32.GetAsyncKeyState(0x7B)
+                state = ctypes.windll.user32.GetAsyncKeyState(0x7B)  # VK_F12
                 is_pressed = bool(state & 0x8000)
                 if is_pressed and not self._f12_was_pressed:
                     self.toggle_pause()
@@ -1335,6 +1534,7 @@ class InputController:
 
 
 def parse_irc_tags(raw_tags: str) -> dict[str, str]:
+    """Extrae los metadatos IRCv3 (badges, user-id, display-name) de un mensaje Twitch."""
     tags: dict[str, str] = {}
     for item in raw_tags.split(";"):
         if "=" in item:
@@ -1353,6 +1553,7 @@ async def evaluate_twitch_command(
     resolver: TwitchFollowerResolver,
     settings: RuntimeSettings,
 ) -> tuple[bool, str]:
+    """Evalúa si un usuario de Twitch cumple los permisos y límites de repetición."""
     mapping = settings.mappings.get(action)
     if not mapping:
         return False, "Comando no mapeado"
@@ -1438,6 +1639,7 @@ async def evaluate_twitch_command(
 
 
 async def listen_twitch(channel: str, controller: InputController) -> None:
+    """Conecta de forma anónima al IRC de Twitch y procesa los mensajes entrantes."""
     uri = "wss://irc-ws.chat.twitch.tv:443"
     clean_channel = channel.strip().lower().lstrip("#")
     resolver = TwitchFollowerResolver(clean_channel)
@@ -1497,6 +1699,7 @@ async def listen_twitch(channel: str, controller: InputController) -> None:
 
 
 def detect_tiktok_mod(user_obj) -> bool:
+    """Inspecciona atributos e insignias de TikTokLive para identificar moderadores."""
     if getattr(user_obj, "is_moderator", False):
         return True
     user_attr = getattr(user_obj, "user_attr", None)
@@ -1522,6 +1725,7 @@ def evaluate_tiktok_command(
     session_follow_times: dict[str, float],
     settings: RuntimeSettings,
 ) -> tuple[bool, str]:
+    """Evalúa los permisos y límites de repetición para un espectador de TikTok."""
     mapping = settings.mappings.get(action)
     if not mapping:
         return False, "Comando no mapeado"
@@ -1591,6 +1795,7 @@ def evaluate_tiktok_command(
 
 
 async def listen_tiktok(username: str, controller: InputController) -> None:
+    """Conecta al directo de TikTok mediante TikTokLiveClient y escucha comentarios."""
     clean_user = username.strip()
     if not clean_user.startswith("@"):
         clean_user = f"@{clean_user}"
@@ -1604,6 +1809,7 @@ async def listen_tiktok(username: str, controller: InputController) -> None:
             client = TikTokLiveClient(unique_id=clean_user)
 
             if FollowEvent is not None:
+
                 @client.on(FollowEvent)
                 async def on_follow(event) -> None:
                     uid = getattr(event.user, "unique_id", "")
@@ -1656,6 +1862,8 @@ async def listen_tiktok(username: str, controller: InputController) -> None:
 
 
 class AsyncEngine:
+    """Puente seguro entre el hilo principal de Tkinter y el bucle asyncio."""
+
     def __init__(self, ui_queue: queue.Queue, settings: RuntimeSettings, protected_hwnds: set[int]):
         self.ui_queue = ui_queue
         self.settings = settings
@@ -1667,6 +1875,7 @@ class AsyncEngine:
         self.running = False
 
     def start(self, target_hwnd: int, target_title: str) -> None:
+        """Lanza el hilo demonio que aloja el event loop asíncrono."""
         if self.running:
             return
         self.running = True
@@ -1678,6 +1887,7 @@ class AsyncEngine:
         self.thread.start()
 
     def _thread_entry(self, target_hwnd: int, target_title: str) -> None:
+        """Inicializa y limpia el bucle asyncio dentro del hilo secundario."""
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         try:
@@ -1690,6 +1900,7 @@ class AsyncEngine:
             self.ui_queue.put(("status", "DETENIDO"))
 
     async def _main(self, target_hwnd: int, target_title: str) -> None:
+        """Supervisa las conexiones activas a Twitch/TikTok y reacciona a cambios en vivo."""
         self.stop_event = asyncio.Event()
         self.controller = InputController(
             target_hwnd=target_hwnd,
@@ -1771,26 +1982,32 @@ class AsyncEngine:
         self.controller.log("[SISTEMA] Motor detenido correctamente.")
 
     def update_target_window(self, hwnd: int, title: str) -> None:
+        """Comunica al controlador un cambio de ventana destino desde la UI."""
         if self.running and self.loop and self.controller:
             self.loop.call_soon_threadsafe(self.controller.set_target_window, hwnd, title)
 
     def refresh_channels(self) -> None:
+        """Solicita sincronizar los canales cuando se añaden o borran mapeos."""
         if self.running and self.loop and self.controller:
             self.loop.call_soon_threadsafe(self.controller.sync_channels)
 
     def stop(self) -> None:
+        """Señaliza la parada ordenada del motor asíncrono."""
         if self.running and self.loop and self.stop_event:
             self.loop.call_soon_threadsafe(self.stop_event.set)
 
     def toggle_pause(self) -> None:
+        """Alterna la pausa del controlador de forma segura entre hilos."""
         if self.running and self.loop and self.controller:
             self.loop.call_soon_threadsafe(self.controller.toggle_pause)
 
     def trigger_test(self, action: str) -> None:
+        """Programa una simulación local del comando tras un breve retardo."""
         if self.running and self.loop and self.controller:
             asyncio.run_coroutine_threadsafe(self._delayed_test(action), self.loop)
 
     async def _delayed_test(self, action: str) -> None:
+        """Espera ``TEST_DELAY_SECONDS`` para dar tiempo a cambiar a la ventana del juego."""
         if not self.controller:
             return
         self.controller.log(f"[PRUEBA] Ejecutando '{action}' en {TEST_DELAY_SECONDS}s...")
@@ -1800,7 +2017,14 @@ class AsyncEngine:
             self.controller.enqueue_message("prueba", "local", action, parsed, True, "")
 
 
+# ---------------------------------------------------------------------------
+# Interfaz gráfica (CustomTkinter)
+# ---------------------------------------------------------------------------
+
+
 class MappingsWindow(ctk.CTkToplevel):
+    """Ventana modal para crear, capturar y personalizar límites por comando."""
+
     def __init__(self, settings_parent: "SettingsWindow", app: "StreamControllerApp"):
         super().__init__(settings_parent)
         self.settings_parent = settings_parent
@@ -1810,6 +2034,8 @@ class MappingsWindow(ctk.CTkToplevel):
         self.minsize(820, 580)
         self.configure(fg_color=BG_ROOT)
 
+        # Registramos el HWND de esta ventana modal para impedir que el motor
+        # envíe pulsaciones sobre ella por accidente.
         self.update_idletasks()
         self.win_hwnd = int(ctypes.windll.user32.GetAncestor(self.winfo_id(), 2) or self.winfo_id())
         self.app.protected_hwnds.add(self.win_hwnd)
@@ -1837,6 +2063,7 @@ class MappingsWindow(ctk.CTkToplevel):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _center_over_parent(self) -> None:
+        """Centra la ventana respecto a su ventana padre de Ajustes."""
         self.update_idletasks()
         px = self.settings_parent.winfo_x()
         py = self.settings_parent.winfo_y()
@@ -1849,6 +2076,7 @@ class MappingsWindow(ctk.CTkToplevel):
         self.geometry(f"{w}x{h}+{x}+{y}")
 
     def _build_ui(self) -> None:
+        """Construye el formulario superior de creación y la cuadrícula de tarjetas."""
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(3, weight=1)
 
@@ -2073,6 +2301,7 @@ class MappingsWindow(ctk.CTkToplevel):
         self._refresh_new_fields()
 
     def _refresh_new_fields(self) -> None:
+        """Alterna los controles visibles del formulario según el tipo de acción/límite."""
         self._cancel_input_capture()
         self.capture_btn.grid_forget()
         self.new_move_menu.grid_forget()
@@ -2090,6 +2319,7 @@ class MappingsWindow(ctk.CTkToplevel):
             self.new_fixed_entry.grid_remove()
 
     def _start_input_capture(self) -> None:
+        """Activa el modo escucha para capturar la siguiente tecla o clic del usuario."""
         if self._is_capturing:
             self._cancel_input_capture()
             return
@@ -2103,9 +2333,11 @@ class MappingsWindow(ctk.CTkToplevel):
         )
         self.feedback_label.configure(text_color=WARNING_PILL_FG)
         self.feedback_var.set("Pulsa ahora cualquier tecla del teclado o botón del ratón...")
+        # Pequeño retardo de 30 ms para no capturar el propio clic sobre el botón.
         self.after(30, self._bind_capture_listeners)
 
     def _bind_capture_listeners(self) -> None:
+        """Enlaza eventos Tkinter e inicia el sondeo Win32 para botones laterales X1/X2."""
         if not self._is_capturing or not self.winfo_exists():
             return
         events = [
@@ -2121,12 +2353,15 @@ class MappingsWindow(ctk.CTkToplevel):
             bind_id = self.bind(seq, handler)
             self._capture_bind_ids.append((seq, bind_id))
 
+        # Tkinter en Windows no siempre dispara ButtonPress-4/5 para botones
+        # laterales, así que los sondeamos con GetAsyncKeyState (VK_XBUTTON1/2).
         user32 = ctypes.windll.user32
         self._x1_was_down = bool(user32.GetAsyncKeyState(0x05) & 0x8000)
         self._x2_was_down = bool(user32.GetAsyncKeyState(0x06) & 0x8000)
         self.after(20, self._poll_side_buttons)
 
     def _poll_side_buttons(self) -> None:
+        """Sondea el estado físico de los botones laterales X1 y X2 durante la captura."""
         if not self._is_capturing or not self.winfo_exists():
             return
         user32 = ctypes.windll.user32
@@ -2143,6 +2378,7 @@ class MappingsWindow(ctk.CTkToplevel):
         self.after(20, self._poll_side_buttons)
 
     def _unbind_capture_listeners(self) -> None:
+        """Limpia los listeners temporales de captura."""
         for seq, bind_id in self._capture_bind_ids:
             try:
                 self.unbind(seq, bind_id)
@@ -2152,12 +2388,14 @@ class MappingsWindow(ctk.CTkToplevel):
         self._is_capturing = False
 
     def _cancel_input_capture(self) -> None:
+        """Cancela una captura en curso y restaura la apariencia del botón."""
         if not self._is_capturing:
             return
         self._unbind_capture_listeners()
         self._update_capture_button_label()
 
     def _update_capture_button_label(self) -> None:
+        """Actualiza el texto y color del botón según la tecla/clic capturado."""
         if self.captured_action_type == ACTION_TYPE_KEY and self.captured_target:
             self.capture_btn.configure(
                 text=f"✓ Tecla: {self.captured_target.upper()}",
@@ -2181,6 +2419,7 @@ class MappingsWindow(ctk.CTkToplevel):
             )
 
     def _on_captured_key(self, event) -> str:
+        """Procesa una tecla pulsada durante el modo captura."""
         if not self._is_capturing:
             return "break"
         key_name = translate_tk_key_event(event)
@@ -2197,6 +2436,7 @@ class MappingsWindow(ctk.CTkToplevel):
         return "break"
 
     def _on_captured_mouse(self, button_name: str) -> str:
+        """Procesa un botón de ratón pulsado durante el modo captura."""
         if not self._is_capturing:
             return "break"
         self.captured_action_type = ACTION_TYPE_CLICK
@@ -2208,6 +2448,7 @@ class MappingsWindow(ctk.CTkToplevel):
         return "break"
 
     def _get_action_badge_style(self, m: CommandMapping) -> tuple[str, str, str]:
+        """Devuelve ``(texto, color_fondo, color_texto)`` de la insignia de acción."""
         if m.action_type == ACTION_TYPE_KEY:
             return f"⌨ Tecla: {m.target.upper()}", WINDOW_BADGE_BG, WINDOW_BADGE_FG
         if m.action_type == ACTION_TYPE_CLICK:
@@ -2215,6 +2456,7 @@ class MappingsWindow(ctk.CTkToplevel):
         return f"🎥 Cámara: {m.target.upper()}", "#113232", "#5EEAD4"
 
     def _rebuild_cards(self) -> None:
+        """Regenera las tarjetas visuales de todos los comandos configurados."""
         for child in self.cards_scroll.winfo_children():
             child.destroy()
 
@@ -2390,6 +2632,7 @@ class MappingsWindow(ctk.CTkToplevel):
             delete_btn.configure(command=make_delete())
 
     def _add_mapping(self) -> None:
+        """Valida los campos del formulario y añade o sobrescribe un comando."""
         self._cancel_input_capture()
         raw_name = self.new_cmd_name_var.get().strip().lower()
         if not raw_name or not re.fullmatch(r"[a-z0-9_]+", raw_name):
@@ -2438,6 +2681,7 @@ class MappingsWindow(ctk.CTkToplevel):
         self.feedback_var.set(f"Comando '{raw_name.upper()}' añadido y guardada su configuración.")
 
     def _reset_defaults(self) -> None:
+        """Restaura todos los mapeos a la configuración inicial de fábrica."""
         self._cancel_input_capture()
         self.app.settings.mappings = {m.name: m for m in get_default_mappings()}
         self.app.engine.refresh_channels()
@@ -2449,6 +2693,7 @@ class MappingsWindow(ctk.CTkToplevel):
         self.feedback_var.set("Mapeo restaurado a los valores por defecto.")
 
     def _on_close(self) -> None:
+        """Libera el bloqueo modal y devuelve el foco a la ventana de Ajustes."""
         self._cancel_input_capture()
         self.app.protected_hwnds.discard(self.win_hwnd)
         self.settings_parent.mappings_window = None
@@ -2460,6 +2705,8 @@ class MappingsWindow(ctk.CTkToplevel):
 
 
 class SettingsWindow(ctk.CTkToplevel):
+    """Ventana de configuración general: turnos, sensibilidad de ratón y permisos."""
+
     def __init__(self, parent: "StreamControllerApp"):
         super().__init__(parent)
         self.parent = parent
@@ -2483,6 +2730,7 @@ class SettingsWindow(ctk.CTkToplevel):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _center_over_parent(self) -> None:
+        """Centra la ventana de Ajustes sobre la ventana principal."""
         self.update_idletasks()
         px = self.parent.winfo_x()
         py = self.parent.winfo_y()
@@ -2503,6 +2751,7 @@ class SettingsWindow(ctk.CTkToplevel):
         var_subs: ctk.StringVar,
         var_mods: ctk.StringVar,
     ) -> None:
+        """Construye la cuadrícula de 4 celdas con los límites de repetición por rango."""
         box = ctk.CTkFrame(
             parent_frame,
             fg_color=BG_SURFACE_ALT,
@@ -2548,6 +2797,7 @@ class SettingsWindow(ctk.CTkToplevel):
             ).pack(pady=(0, 6))
 
     def _build_ui(self) -> None:
+        """Construye las tarjetas de configuración de turnos, ratón, Twitch y TikTok."""
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
@@ -3067,6 +3317,7 @@ class SettingsWindow(ctk.CTkToplevel):
         self.parent.tiktok_exclusive_var.trace_add("write", self._on_exclusive_changed)
 
     def refresh_mapping_summary(self) -> None:
+        """Actualiza el resumen de comandos activos mostrado en la tarjeta de acceso."""
         total = len(self.parent.settings.mappings)
         preview = ", ".join(list(self.parent.settings.mappings.keys())[:8])
         if total > 8:
@@ -3074,6 +3325,7 @@ class SettingsWindow(ctk.CTkToplevel):
         self.mapping_summary_label.configure(text=f"{total} comandos activos ({preview})")
 
     def _open_mappings_window(self) -> None:
+        """Abre o enfoca la subventana de mapeo individual de botones."""
         if self.mappings_window is not None and self.mappings_window.winfo_exists():
             self.mappings_window.lift()
             self.mappings_window.focus()
@@ -3081,19 +3333,22 @@ class SettingsWindow(ctk.CTkToplevel):
         self.mappings_window = MappingsWindow(self, self.parent)
 
     def _on_exclusive_changed(self, *_args) -> None:
+        """Reacciona cuando se escribe o borra un usuario exclusivo."""
         if self.winfo_exists():
             self._refresh_visibility()
 
     def _on_mouse_slider_change(self, _value: float) -> None:
+        """Sincroniza en tiempo real los deslizadores de distancia y velocidad de ratón."""
         self.mouse_dist_val_label.configure(text=f"{int(round(self.parent.mouse_dist_var.get()))} px")
         self.mouse_speed_val_label.configure(text=f"{self.parent.mouse_speed_var.get():.1f}x")
         self.parent._sync_settings()
 
     def _refresh_visibility(self) -> None:
+        """Muestra u oculta opciones dependientes (turnos, usuario exclusivo, OAuth)."""
         if self.parent.yield_var.get():
             self.yield_banner.configure(fg_color=WARNING_PILL_BG)
             self.yield_desc_label.configure(
-                text="Modo Turnos activo: el chat se pausa al detectar que mueves el ratón o pulsas teclas.",
+                text="Modo por Turnos activo: el chat se pausa al detectar que mueves el ratón o pulsas teclas.",
                 text_color=WARNING_PILL_FG,
             )
             self.yield_secs_frame.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="w")
@@ -3143,10 +3398,12 @@ class SettingsWindow(ctk.CTkToplevel):
                 self.tiktok_mins_frame.grid_remove()
 
     def _on_save_and_close(self) -> None:
+        """Persiste todos los ajustes en disco y cierra la ventana."""
         self.parent._save_config(notify=True)
         self._on_close()
 
     def _on_close(self) -> None:
+        """Cierra cualquier subventana abierta y libera el foco modal."""
         if self.mappings_window is not None and self.mappings_window.winfo_exists():
             self.mappings_window._on_close()
         self.parent.protected_hwnds.discard(self.win_hwnd)
@@ -3156,6 +3413,8 @@ class SettingsWindow(ctk.CTkToplevel):
 
 
 class StreamControllerApp(ctk.CTk):
+    """Ventana principal de la aplicación y punto de coordinación de la interfaz."""
+
     def __init__(self):
         super().__init__()
         self.title("Chat Game Controller - Twitch & TikTok")
@@ -3173,6 +3432,7 @@ class StreamControllerApp(ctk.CTk):
         self.settings_window: SettingsWindow | None = None
         self.window_map: dict[str, int] = {}
 
+        # Variables reactivas vinculadas a los controles de la interfaz
         self.twitch_channel_var = ctk.StringVar(value=self.settings.twitch_channel)
         self.twitch_enabled_var = ctk.BooleanVar(value=self.settings.twitch_enabled)
         self.tiktok_user_var = ctk.StringVar(value=self.settings.tiktok_user)
@@ -3211,6 +3471,7 @@ class StreamControllerApp(ctk.CTk):
         self.after(50, self._poll_queue)
 
     def _build_ui(self) -> None:
+        """Ensambla el panel principal: cabecera, tarjetas de origen, controles y consola."""
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(4, weight=1)
 
@@ -3627,6 +3888,7 @@ class StreamControllerApp(ctk.CTk):
         self._configure_log_tags()
 
     def _configure_log_tags(self) -> None:
+        """Define los estilos de color por categoría para la consola de eventos."""
         tb = self.log_box._textbox
         tb.tag_config("twitch", foreground="#C084FC")
         tb.tag_config("tiktok", foreground="#FB7185")
@@ -3637,6 +3899,7 @@ class StreamControllerApp(ctk.CTk):
         tb.tag_config("sys_test", foreground="#A78BFA")
 
     def _classify_log_line(self, line: str) -> str | None:
+        """Asigna la etiqueta de color correspondiente según el prefijo del mensaje."""
         if "[AVISO]" in line or "[ERROR]" in line:
             return "sys_warn"
         if "[OMITIDO" in line or "-> En espera:" in line:
@@ -3654,10 +3917,12 @@ class StreamControllerApp(ctk.CTk):
         return None
 
     def refresh_commands_display(self) -> None:
+        """Actualiza la lista de comandos activos sobre el panel de registro."""
         comandos_txt = ", ".join(self.settings.mappings.keys())
         self.commands_header_label.configure(text=f"Comandos activos (+N, ej: w3):  {comandos_txt}")
 
     def _toggle_twitch_platform(self) -> None:
+        """Activa o silencia la escucha de Twitch en caliente."""
         new_state = not self.twitch_enabled_var.get()
         self.twitch_enabled_var.set(new_state)
         self._sync_settings()
@@ -3667,6 +3932,7 @@ class StreamControllerApp(ctk.CTk):
             self._append_log(f"[TWITCH] Chat {estado} en vivo.")
 
     def _toggle_tiktok_platform(self) -> None:
+        """Activa o silencia la escucha de TikTok Live en caliente."""
         new_state = not self.tiktok_enabled_var.get()
         self.tiktok_enabled_var.set(new_state)
         self._sync_settings()
@@ -3676,6 +3942,7 @@ class StreamControllerApp(ctk.CTk):
             self._append_log(f"[TIKTOK] Chat {estado} en vivo.")
 
     def _refresh_platform_toggle_visuals(self) -> None:
+        """Actualiza las píldoras ACTIVO / OFF de Twitch y TikTok."""
         if self.twitch_enabled_var.get():
             self.twitch_toggle_btn.configure(
                 text="ACTIVO",
@@ -3711,6 +3978,7 @@ class StreamControllerApp(ctk.CTk):
             )
 
     def _open_settings(self) -> None:
+        """Abre o enfoca la ventana de Ajustes avanzados."""
         if self.settings_window is not None and self.settings_window.winfo_exists():
             self.settings_window.lift()
             self.settings_window.focus()
@@ -3718,6 +3986,7 @@ class StreamControllerApp(ctk.CTk):
         self.settings_window = SettingsWindow(self)
 
     def _bind_live_settings(self) -> None:
+        """Suscribe todas las variables Tkinter para sincronizarlas al instante."""
         vars_to_trace = [
             self.twitch_channel_var,
             self.twitch_enabled_var,
@@ -3748,6 +4017,7 @@ class StreamControllerApp(ctk.CTk):
             var.trace_add("write", lambda *_: self._sync_settings())
 
     def _parse_positive_int(self, var: ctk.StringVar, default: int) -> int:
+        """Convierte un StringVar numérico acotándolo al rango [1, 100]."""
         try:
             val = int(var.get().strip())
             return max(1, min(100, val))
@@ -3755,6 +4025,7 @@ class StreamControllerApp(ctk.CTk):
             return default
 
     def _sync_settings(self) -> None:
+        """Vuelca el estado de las variables de interfaz al objeto ``RuntimeSettings``."""
         self.settings.twitch_channel = self.twitch_channel_var.get().strip()
         self.settings.twitch_enabled = self.twitch_enabled_var.get()
         self.settings.tiktok_user = self.tiktok_user_var.get().strip()
@@ -3798,6 +4069,7 @@ class StreamControllerApp(ctk.CTk):
             self.settings.tiktok_min_minutes = 0.0
 
     def _save_config(self, notify: bool = False) -> None:
+        """Sincroniza y guarda la configuración en disco."""
         self._sync_settings()
         ok, info = save_settings_to_disk(self.settings)
         if notify:
@@ -3807,6 +4079,7 @@ class StreamControllerApp(ctk.CTk):
                 self._append_log(f"[ERROR] No se pudo guardar la configuración: {info}")
 
     def _refresh_windows(self) -> None:
+        """Refresca el desplegable con las ventanas abiertas del sistema."""
         current = self.window_combo.get()
         self.window_map = get_open_windows(exclude_hwnds=self.protected_hwnds)
         options = [NO_WINDOW_LABEL] + list(self.window_map.keys())
@@ -3818,12 +4091,14 @@ class StreamControllerApp(ctk.CTk):
             self.window_combo.set(NO_WINDOW_LABEL)
 
     def _on_window_selected(self, selected: str) -> None:
+        """Notifica al motor la nueva ventana seleccionada en el desplegable."""
         hwnd = self.window_map.get(selected, 0)
         self.engine.update_target_window(hwnd, selected)
         if hwnd and self.engine.running:
             self._append_log(f"[VENTANA] Objetivo cambiado a: '{selected}'")
 
     def _on_start(self) -> None:
+        """Valida la ventana objetivo y arranca el motor de escucha y control."""
         selected_title = self.window_combo.get()
         target_hwnd = self.window_map.get(selected_title, 0)
         if not target_hwnd or selected_title == NO_WINDOW_LABEL or is_own_process_window(target_hwnd):
@@ -3839,22 +4114,26 @@ class StreamControllerApp(ctk.CTk):
         self.tiktok_entry.configure(state="disabled")
 
     def _on_stop(self) -> None:
+        """Detiene el motor asíncrono y deshabilita los controles activos."""
         self.engine.stop()
         self.stop_btn.configure(state="disabled")
         self.pause_btn.configure(state="disabled")
 
     def _on_quick_test(self, action: str) -> None:
+        """Dispara un comando de prueba local con retardo de 2 segundos."""
         if not self.engine.running:
             self._append_log("[AVISO] Pulsa 'Iniciar' antes de lanzar una prueba.")
             return
         self.engine.trigger_test(action)
 
     def _clear_logs(self) -> None:
+        """Limpia todo el historial visible de la consola."""
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
 
     def _append_log_lines(self, lines: list[str]) -> None:
+        """Inserta un lote de líneas coloreadas en el cuadro de texto y recorta el exceso."""
         if not lines:
             return
         tb = self.log_box._textbox
@@ -3872,9 +4151,11 @@ class StreamControllerApp(ctk.CTk):
         self.log_box.configure(state="disabled")
 
     def _append_log(self, text: str) -> None:
+        """Añade una única línea al registro."""
         self._append_log_lines([text])
 
     def _update_status(self, status: str) -> None:
+        """Actualiza la píldora de estado y restaura los botones al detenerse."""
         pill_styles = {
             "ACTIVO": (SUCCESS_PILL_BG, SUCCESS_COLOR, SUCCESS_PILL_FG),
             "PAUSADO": (WARNING_PILL_BG, WARNING_COLOR, WARNING_PILL_FG),
@@ -3891,6 +4172,7 @@ class StreamControllerApp(ctk.CTk):
             self.tiktok_entry.configure(state="normal")
 
     def _poll_queue(self) -> None:
+        """Drena mensajes pendientes desde el hilo del motor cada 50 ms."""
         log_batch: list[str] = []
         latest_status: str | None = None
         for _ in range(120):
@@ -3909,6 +4191,7 @@ class StreamControllerApp(ctk.CTk):
         self.after(50, self._poll_queue)
 
     def _on_close(self) -> None:
+        """Guarda la configuración y detiene el motor antes de cerrar la ventana."""
         self._save_config(notify=False)
         self.engine.stop()
         self.destroy()
