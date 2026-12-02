@@ -1,0 +1,4 @@
+﻿customtkinter
+pydirectinput
+TikTokLive
+websockets
